@@ -4,8 +4,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.templating import Jinja2Templates
 from pypdf import PdfReader
 
@@ -31,6 +31,7 @@ def init_db():
                   request_id TEXT,
                   filename TEXT,
                   page_count INTEGER,
+                  file_size INTEGER,
                   file_path TEXT,
                   FOREIGN KEY(request_id) REFERENCES requests(id))""")
     conn.commit()
@@ -80,11 +81,24 @@ async def view_request(request: Request, request_id: str):
 
     c.execute("SELECT * FROM files WHERE request_id = ?", (request_id,))
     files_data = c.fetchall()
+
+    # Calculate totals
+    total_pages = sum(f["page_count"] for f in files_data)
+    total_size = sum(f["file_size"] for f in files_data)
+    file_count = len(files_data)
+
     conn.close()
 
     return templates.TemplateResponse(
         "request_detail.html",
-        {"request": request, "req": req_data, "files": files_data},
+        {
+            "request": request,
+            "req": req_data,
+            "files": files_data,
+            "file_count": file_count,
+            "total_pages": total_pages,
+            "total_size": total_size,
+        },
     )
 
 
@@ -102,7 +116,7 @@ async def upload_files(files: list[UploadFile] = File(...)):
     c = conn.cursor()
     c.execute(
         "INSERT INTO requests (id, created_at, status) VALUES (?, ?, ?)",
-        (request_id, datetime.now(), "completed"),
+        (request_id, datetime.now(), "uploaded"),
     )
 
     # Process each file
@@ -111,6 +125,9 @@ async def upload_files(files: list[UploadFile] = File(...)):
         file_path = request_dir / file.filename
         with open(file_path, "wb") as f:
             shutil.copyfileobj(file.file, f)
+
+        # Get file size
+        file_size = file_path.stat().st_size
 
         # Count pages
         try:
@@ -121,9 +138,9 @@ async def upload_files(files: list[UploadFile] = File(...)):
 
         # Save file metadata
         c.execute(
-            """INSERT INTO files (request_id, filename, page_count, file_path)
-                     VALUES (?, ?, ?, ?)""",
-            (request_id, file.filename, page_count, str(file_path)),
+            """INSERT INTO files (request_id, filename, page_count, file_size, file_path)
+                     VALUES (?, ?, ?, ?, ?)""",
+            (request_id, file.filename, page_count, file_size, str(file_path)),
         )
 
     conn.commit()
@@ -131,6 +148,75 @@ async def upload_files(files: list[UploadFile] = File(...)):
 
     return {"request_id": request_id}
 
+
+@app.post("/request/{request_id}/process")
+async def process_request(request_id: str, operations: list[str] = Form(...)):
+    """
+    Process PDFs with selected operations
+    """
+    conn = get_db()
+    c = conn.cursor()
+
+    # Check if request exists
+    c.execute("SELECT * FROM requests WHERE id = ?", (request_id,))
+    req = c.fetchone()
+    if not req:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    # Get all files for this request
+    c.execute("SELECT * FROM files WHERE request_id = ?", (request_id,))
+    files = c.fetchall()
+
+    # Update status
+    c.execute("UPDATE requests SET status = ? WHERE id = ?", ("processing", request_id))
+    conn.commit()
+    conn.close()
+
+    # Process operations
+    for operation in operations:
+        if operation == "ocr":
+            await perform_ocr(request_id, files)
+        elif operation == "rotate_ocr":
+            await perform_rotate_based_on_ocr(request_id, files)
+
+    # Update status to completed
+    conn = get_db()
+    c = conn.cursor()
+    c.execute("UPDATE requests SET status = ? WHERE id = ?", ("completed", request_id))
+    conn.commit()
+    conn.close()
+
+    return JSONResponse({"status": "success", "message": "Processing completed"})
+
+
+async def perform_ocr(request_id: str, files: list):
+    """
+    Perform OCR on all PDF files
+    TODO: Implement OCR functionality
+    """
+    pass
+
+
+async def perform_rotate_based_on_ocr(request_id: str, files: list):
+    """
+    Rotate pages based on OCR text detection
+    TODO: Implement rotation based on OCR
+    """
+    pass
+
+
+def format_file_size(size_bytes: int) -> str:
+    """Convert bytes to human-readable format"""
+    for unit in ["B", "KB", "MB", "GB"]:
+        if size_bytes < 1024.0:
+            return f"{size_bytes:.1f} {unit}"
+        size_bytes /= 1024.0
+    return f"{size_bytes:.1f} TB"
+
+
+# Make format_file_size available in templates
+templates.env.globals["format_size"] = format_file_size
 
 if __name__ == "__main__":
     import uvicorn

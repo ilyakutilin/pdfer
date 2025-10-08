@@ -7,19 +7,56 @@
         nav {
             margin-bottom: 2rem;
         }
+        .info-line {
+            margin: 0.3rem 0;
+        }
+        .operations-block {
+            background: #f8f9fa;
+            padding: 1.5rem;
+            margin: 2rem 0;
+            border-radius: 8px;
+            border: 1px solid #dee2e6;
+        }
+        .operations-block h2 {
+            margin-top: 0;
+            font-size: 1.3rem;
+        }
+        .operation-checkbox {
+            margin: 0.8rem 0;
+        }
+        .operation-checkbox label {
+            display: flex;
+            align-items: center;
+            cursor: pointer;
+        }
+        .operation-checkbox input[type="checkbox"] {
+            margin-right: 0.5rem;
+            cursor: pointer;
+        }
+        .operation-description {
+            font-size: 0.85rem;
+            color: #666;
+            margin-left: 1.5rem;
+            margin-top: 0.2rem;
+        }
         .file-card {
             background: #f5f5f5;
-            padding: 1rem;
-            margin: 1rem 0;
-            border-radius: 8px;
+            padding: 0.7rem 1rem;
+            margin: 0.5rem 0;
+            border-radius: 6px;
+            font-size: 0.9rem;
         }
         .file-name {
-            font-weight: bold;
-            margin-bottom: 0.5rem;
+            font-weight: 500;
+            margin-bottom: 0.2rem;
         }
         .file-info {
             color: #666;
-            font-size: 0.9rem;
+            font-size: 0.85rem;
+        }
+        #processBtn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
         }
     </style>
 </head>
@@ -37,8 +74,34 @@
 
         <h1>Request: {{ req['id'] }}</h1>
         
-        <p><strong>Created:</strong> {{ req['created_at'] }}</p>
-        <p><strong>Status:</strong> {{ req['status'] }}</p>
+        <p class="info-line"><strong>Created:</strong> {{ req['created_at'] }}</p>
+        <p class="info-line"><strong>Status:</strong> {{ req['status'] }}</p>
+        <p class="info-line"><strong>Files:</strong> {{ file_count }} | <strong>Total Pages:</strong> {{ total_pages }} | <strong>Total Size:</strong> {{ format_size(total_size) }}</p>
+
+        <div class="operations-block">
+            <h2>Processing Operations</h2>
+            <p style="margin-top: 0; color: #666; font-size: 0.9rem;">Select operations to apply to all files in this request:</p>
+            
+            <form id="operationsForm">
+                <div class="operation-checkbox">
+                    <label>
+                        <input type="checkbox" name="operation" value="ocr" id="opOcr">
+                        <span>Perform OCR</span>
+                    </label>
+                    <div class="operation-description">Extract text from scanned documents and images</div>
+                </div>
+                
+                <div class="operation-checkbox">
+                    <label>
+                        <input type="checkbox" name="operation" value="rotate_ocr" id="opRotate">
+                        <span>Rotate Pages Based on OCR</span>
+                    </label>
+                    <div class="operation-description">Automatically detect and correct page orientation</div>
+                </div>
+
+                <button type="submit" id="processBtn" disabled>Start Processing</button>
+            </form>
+        </div>
 
         <h2>Files</h2>
         
@@ -46,7 +109,7 @@
             {% for file in files %}
             <div class="file-card">
                 <div class="file-name">📄 {{ file['filename'] }}</div>
-                <div class="file-info">Pages: {{ file['page_count'] }}</div>
+                <div class="file-info">{{ file['page_count'] }} pages • {{ format_size(file['file_size']) }}</div>
             </div>
             {% endfor %}
         {% else %}
@@ -57,5 +120,57 @@
             <a href="/requests" role="button" class="secondary">← Back to Requests</a>
         </p>
     </main>
+
+    <script>
+        const form = document.getElementById('operationsForm');
+        const processBtn = document.getElementById('processBtn');
+        const checkboxes = document.querySelectorAll('input[name="operation"]');
+
+        // Enable/disable button based on checkbox selection
+        function updateButtonState() {
+            const anyChecked = Array.from(checkboxes).some(cb => cb.checked);
+            processBtn.disabled = !anyChecked;
+        }
+
+        checkboxes.forEach(cb => {
+            cb.addEventListener('change', updateButtonState);
+        });
+
+        form.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            
+            const selectedOps = Array.from(checkboxes)
+                .filter(cb => cb.checked)
+                .map(cb => cb.value);
+
+            if (selectedOps.length === 0) return;
+
+            processBtn.disabled = true;
+            processBtn.textContent = 'Processing...';
+
+            try {
+                const formData = new FormData();
+                selectedOps.forEach(op => formData.append('operations', op));
+
+                const response = await fetch('/request/{{ req["id"] }}/process', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (response.ok) {
+                    alert('Processing completed successfully!');
+                    window.location.reload();
+                } else {
+                    alert('Processing failed. Please try again.');
+                    processBtn.disabled = false;
+                    processBtn.textContent = 'Start Processing';
+                }
+            } catch (error) {
+                alert('Error: ' + error.message);
+                processBtn.disabled = false;
+                processBtn.textContent = 'Start Processing';
+            }
+        });
+    </script>
 </body>
 </html>
