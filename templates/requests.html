@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>My Requests - PDF Service</title>
+    <link rel="stylesheet" href="https://unpkg.com/@picocss/pico@latest/css/pico.min.css">
+    <style>
+        nav {
+            margin-bottom: 2rem;
+        }
+        table {
+            width: 100%;
+        }
+        .request-link {
+            text-decoration: none;
+            color: #0066cc;
+        }
+        .request-link:hover {
+            text-decoration: underline;
+        }
+    </style>
+</head>
+<body>
+    <main class="container">
+        <nav>
+            <ul>
+                <li><strong>PDF Service</strong></li>
+            </ul>
+            <ul>
+                <li><a href="/">Upload</a></li>
+                <li><a href="/requests">My Requests</a></li>
+            </ul>
+        </nav>
+
+        <h1>My Requests</h1>
+
+        {% if requests %}
+        <table>
+            <thead>
+                <tr>
+                    <th>Request ID</th>
+                    <th>Created</th>
+                    <th>Files</th>
+                    <th>Status</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for req in requests %}
+                <tr>
+                    <td>
+                        <a href="/request/{{ req['id'] }}" class="request-link">
+                            {{ req['id'] }}
+                        </a>
+                    </td>
+                    <td>{{ req['created_at'] }}</td>
+                    <td>{{ req['file_count'] }}</td>
+                    <td>{{ req['status'] }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+        {% else %}
+        <p>No requests yet. <a href="/">Upload some files</a> to get started!</p>
+        {% endif %}
+    </main>
+</body>
+</html>

@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Request {{ req['id'] }} - PDF Service</title>
+    <link rel="stylesheet" href="https://unpkg.com/@picocss/pico@latest/css/pico.min.css">
+    <style>
+        nav {
+            margin-bottom: 2rem;
+        }
+        .file-card {
+            background: #f5f5f5;
+            padding: 1rem;
+            margin: 1rem 0;
+            border-radius: 8px;
+        }
+        .file-name {
+            font-weight: bold;
+            margin-bottom: 0.5rem;
+        }
+        .file-info {
+            color: #666;
+            font-size: 0.9rem;
+        }
+    </style>
+</head>
+<body>
+    <main class="container">
+        <nav>
+            <ul>
+                <li><strong>PDF Service</strong></li>
+            </ul>
+            <ul>
+                <li><a href="/">Upload</a></li>
+                <li><a href="/requests">My Requests</a></li>
+            </ul>
+        </nav>
+
+        <h1>Request: {{ req['id'] }}</h1>
+        
+        <p><strong>Created:</strong> {{ req['created_at'] }}</p>
+        <p><strong>Status:</strong> {{ req['status'] }}</p>
+
+        <h2>Files</h2>
+        
+        {% if files %}
+            {% for file in files %}
+            <div class="file-card">
+                <div class="file-name">📄 {{ file['filename'] }}</div>
+                <div class="file-info">Pages: {{ file['page_count'] }}</div>
+            </div>
+            {% endfor %}
+        {% else %}
+            <p>No files in this request.</p>
+        {% endif %}
+
+        <p style="margin-top: 2rem;">
+            <a href="/requests" role="button" class="secondary">← Back to Requests</a>
+        </p>
+    </main>
+</body>
+</html>
