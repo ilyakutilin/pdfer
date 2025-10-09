@@ -58,6 +58,46 @@
             opacity: 0.5;
             cursor: not-allowed;
         }
+        .progress-section {
+            display: none;
+            margin: 2rem 0;
+            padding: 1rem;
+            background: #e7f3ff;
+            border-radius: 8px;
+            border-left: 4px solid #0066cc;
+        }
+        .progress-section.show {
+            display: block;
+        }
+        .progress-bar {
+            width: 100%;
+            height: 24px;
+            background: #e0e0e0;
+            border-radius: 12px;
+            overflow: hidden;
+            margin: 1rem 0;
+        }
+        .progress-fill {
+            height: 100%;
+            background: linear-gradient(90deg, #0066cc, #0052a3);
+            width: 0%;
+            transition: width 0.3s;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: white;
+            font-size: 0.8rem;
+            font-weight: bold;
+        }
+        .progress-info {
+            display: flex;
+            justify-content: space-between;
+            font-size: 0.9rem;
+            margin: 0.5rem 0;
+        }
+        .progress-info strong {
+            color: #0066cc;
+        }
     </style>
 </head>
 <body>
@@ -75,10 +115,28 @@
         <h1>Request: {{ req['id'] }}</h1>
         
         <p class="info-line"><strong>Created:</strong> {{ req['created_at'] }}</p>
-        <p class="info-line"><strong>Status:</strong> {{ req['status'] }}</p>
+        <p class="info-line"><strong>Status:</strong> <span id="statusText">{{ req['status'] }}</span></p>
         <p class="info-line"><strong>Files:</strong> {{ file_count }} | <strong>Total Pages:</strong> {{ total_pages }} | <strong>Total Size:</strong> {{ format_size(total_size) }}</p>
 
-        <div class="operations-block">
+        <div id="progressSection" class="progress-section">
+            <h3 style="margin-top: 0;">Processing in Progress</h3>
+            <div class="progress-bar">
+                <div class="progress-fill" id="progressFill">0%</div>
+            </div>
+            <div class="progress-info">
+                <span>Files: <strong id="filesProcessed">0</strong> / <strong id="filesTotal">{{ file_count }}</strong></span>
+                <span>ETA: <strong id="etaText">Calculating...</strong></span>
+            </div>
+            <p id="currentFileText" style="font-size: 0.85rem; color: #666; margin: 0.5rem 0;"></p>
+        </div>
+
+        <div id="completedSection" class="progress-section" style="background: #e7ffe7; border-left-color: #28a745; display: none;">
+            <h3 style="margin-top: 0; color: #28a745;">✓ Processing Completed</h3>
+            <p>All files have been processed successfully!</p>
+            <a href="/request/{{ req['id'] }}/download" role="button">📥 Download Processed Files (ZIP)</a>
+        </div>
+
+        <div class="operations-block" id="operationsBlock">
             <h2>Processing Operations</h2>
             <p style="margin-top: 0; color: #666; font-size: 0.9rem;">Select operations to apply to all files in this request:</p>
             
@@ -93,7 +151,7 @@
                 
                 <div class="operation-checkbox">
                     <label>
-                        <input type="checkbox" name="operation" value="rotate_ocr" id="opRotate">
+                        <input type="checkbox" name="operation" value="rotate" id="opRotate">
                         <span>Rotate Pages Based on OCR</span>
                     </label>
                     <div class="operation-description">Automatically detect and correct page orientation</div>
@@ -124,7 +182,23 @@
     <script>
         const form = document.getElementById('operationsForm');
         const processBtn = document.getElementById('processBtn');
+        const operationsBlock = document.getElementById('operationsBlock');
+        const progressSection = document.getElementById('progressSection');
         const checkboxes = document.querySelectorAll('input[name="operation"]');
+        const requestId = "{{ req['id'] }}";
+        let pollingInterval = null;
+
+        // Check if processing is already in progress
+        function checkProcessingStatus() {
+            fetch(`/request/${requestId}/progress`)
+                .then(res => res.json())
+                .then(data => {
+                    if (data.status === 'processing') {
+                        startPolling();
+                    }
+                })
+                .catch(err => console.error('Error checking status:', err));
+        }
 
         // Enable/disable button based on checkbox selection
         function updateButtonState() {
@@ -146,31 +220,87 @@
             if (selectedOps.length === 0) return;
 
             processBtn.disabled = true;
-            processBtn.textContent = 'Processing...';
+            operationsBlock.style.display = 'none';
 
             try {
                 const formData = new FormData();
                 selectedOps.forEach(op => formData.append('operations', op));
 
-                const response = await fetch('/request/{{ req["id"] }}/process', {
+                const response = await fetch(`/request/${requestId}/process`, {
                     method: 'POST',
                     body: formData
                 });
 
                 if (response.ok) {
-                    alert('Processing completed successfully!');
-                    window.location.reload();
+                    startPolling();
                 } else {
-                    alert('Processing failed. Please try again.');
+                    alert('Failed to start processing. Please try again.');
                     processBtn.disabled = false;
-                    processBtn.textContent = 'Start Processing';
+                    operationsBlock.style.display = 'block';
                 }
             } catch (error) {
                 alert('Error: ' + error.message);
                 processBtn.disabled = false;
-                processBtn.textContent = 'Start Processing';
+                operationsBlock.style.display = 'block';
             }
         });
+
+        function startPolling() {
+            progressSection.classList.add('show');
+            
+            if (pollingInterval) {
+                clearInterval(pollingInterval);
+            }
+            
+            pollingInterval = setInterval(pollProgress, 1000);
+            pollProgress(); // Call immediately
+        }
+
+        function pollProgress() {
+            fetch(`/request/${requestId}/progress`)
+                .then(res => res.json())
+                .then(data => {
+                    document.getElementById('statusText').textContent = data.status;
+                    document.getElementById('progressFill').style.width = data.progress + '%';
+                    document.getElementById('progressFill').textContent = data.progress + '%';
+                    document.getElementById('filesProcessed').textContent = data.files_processed;
+                    document.getElementById('filesTotal').textContent = data.files_total;
+                    
+                    if (data.current_file) {
+                        document.getElementById('currentFileText').textContent = 
+                            `Currently processing: ${data.current_file}`;
+                    }
+                    
+                    // Format ETA
+                    if (data.eta_seconds > 0) {
+                        const minutes = Math.floor(data.eta_seconds / 60);
+                        const seconds = data.eta_seconds % 60;
+                        if (minutes > 0) {
+                            document.getElementById('etaText').textContent = 
+                                `${minutes}m ${seconds}s remaining`;
+                        } else {
+                            document.getElementById('etaText').textContent = 
+                                `${seconds}s remaining`;
+                        }
+                    }
+                    
+                    // Stop polling when completed or error
+                    if (data.status === 'completed' || data.status === 'error') {
+                        clearInterval(pollingInterval);
+                        if (data.status === 'completed') {
+                            document.getElementById('progressSection').style.display = 'none';
+                            document.getElementById('completedSection').style.display = 'block';
+                        } else {
+                            progressSection.classList.remove('show');
+                            alert('Processing failed. Please try again.');
+                        }
+                    }
+                })
+                .catch(err => console.error('Polling error:', err));
+        }
+
+        // Check on page load
+        checkProcessingStatus();
     </script>
 </body>
 </html>

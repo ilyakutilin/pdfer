@@ -1,13 +1,23 @@
+import asyncio
+import io
+import logging
 import shutil
 import sqlite3
 import uuid
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
+import ocrmypdf
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from pypdf import PdfReader
+
+# Setup logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 app = FastAPI()
 templates = Jinja2Templates(directory="templates")
@@ -16,6 +26,7 @@ templates = Jinja2Templates(directory="templates")
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
 DB_PATH = "pdf_service.db"
+EXECUTOR = ThreadPoolExecutor(max_workers=2)  # Limit concurrent PDF processing
 
 
 # Initialize database
@@ -25,7 +36,12 @@ def init_db():
     c.execute("""CREATE TABLE IF NOT EXISTS requests
                  (id TEXT PRIMARY KEY, 
                   created_at TIMESTAMP,
-                  status TEXT)""")
+                  status TEXT,
+                  operations TEXT,
+                  files_total INTEGER DEFAULT 0,
+                  files_processed INTEGER DEFAULT 0,
+                  current_file TEXT,
+                  eta_seconds INTEGER DEFAULT 0)""")
     c.execute("""CREATE TABLE IF NOT EXISTS files
                  (id INTEGER PRIMARY KEY AUTOINCREMENT,
                   request_id TEXT,
@@ -33,6 +49,7 @@ def init_db():
                   page_count INTEGER,
                   file_size INTEGER,
                   file_path TEXT,
+                  output_path TEXT,
                   FOREIGN KEY(request_id) REFERENCES requests(id))""")
     conn.commit()
     conn.close()
@@ -102,6 +119,78 @@ async def view_request(request: Request, request_id: str):
     )
 
 
+@app.get("/request/{request_id}/progress")
+async def get_progress(request_id: str):
+    """Get current processing progress"""
+    conn = get_db()
+    c = conn.cursor()
+    c.execute(
+        "SELECT status, files_total, files_processed, current_file, eta_seconds FROM requests WHERE id = ?",
+        (request_id,),
+    )
+    req = c.fetchone()
+    conn.close()
+
+    if not req:
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    if req["files_total"] > 0:
+        progress_percent = int((req["files_processed"] / req["files_total"]) * 100)
+    else:
+        progress_percent = 0
+
+    return JSONResponse(
+        {
+            "status": req["status"],
+            "progress": progress_percent,
+            "files_processed": req["files_processed"],
+            "files_total": req["files_total"],
+            "current_file": req["current_file"],
+            "eta_seconds": req["eta_seconds"],
+        }
+    )
+
+
+@app.get("/request/{request_id}/download")
+async def download_processed_files(request_id: str):
+    """Download processed files as ZIP"""
+    conn = get_db()
+    c = conn.cursor()
+
+    c.execute("SELECT * FROM requests WHERE id = ?", (request_id,))
+    req = c.fetchone()
+    if not req:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    c.execute(
+        "SELECT output_path, filename FROM files WHERE request_id = ?", (request_id,)
+    )
+    files = c.fetchall()
+    conn.close()
+
+    if not files:
+        raise HTTPException(status_code=404, detail="No files found")
+
+    # Create ZIP file in memory
+    zip_buffer = io.BytesIO()
+    with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zip_file:
+        for file in files:
+            output_path = Path(file["output_path"])
+            if output_path.exists():
+                zip_file.write(output_path, arcname=file["filename"])
+
+    zip_buffer.seek(0)
+
+    return StreamingResponse(
+        iter([zip_buffer.getvalue()]),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f"attachment; filename=processed_{request_id}.zip"
+        },
+    )
+
+
 @app.post("/upload")
 async def upload_files(files: list[UploadFile] = File(...)):
     # Generate unique request ID
@@ -133,14 +222,25 @@ async def upload_files(files: list[UploadFile] = File(...)):
         try:
             pdf_reader = PdfReader(file_path)
             page_count = len(pdf_reader.pages)
-        except Exception:
+        except Exception as e:
+            logger.error(f"Error reading PDF {file.filename}: {e}")
             page_count = 0
+
+        # Define output path
+        output_path = request_dir / f"processed_{file.filename}"
 
         # Save file metadata
         c.execute(
-            """INSERT INTO files (request_id, filename, page_count, file_size, file_path)
-                     VALUES (?, ?, ?, ?, ?)""",
-            (request_id, file.filename, page_count, file_size, str(file_path)),
+            """INSERT INTO files (request_id, filename, page_count, file_size, file_path, output_path)
+                     VALUES (?, ?, ?, ?, ?, ?)""",
+            (
+                request_id,
+                file.filename,
+                page_count,
+                file_size,
+                str(file_path),
+                str(output_path),
+            ),
         )
 
     conn.commit()
@@ -152,7 +252,7 @@ async def upload_files(files: list[UploadFile] = File(...)):
 @app.post("/request/{request_id}/process")
 async def process_request(request_id: str, operations: list[str] = Form(...)):
     """
-    Process PDFs with selected operations
+    Start PDF processing with selected operations
     """
     conn = get_db()
     c = conn.cursor()
@@ -168,42 +268,139 @@ async def process_request(request_id: str, operations: list[str] = Form(...)):
     c.execute("SELECT * FROM files WHERE request_id = ?", (request_id,))
     files = c.fetchall()
 
-    # Update status
-    c.execute("UPDATE requests SET status = ? WHERE id = ?", ("processing", request_id))
+    # Store operations and initialize progress
+    operations_str = ",".join(operations)
+    c.execute(
+        """UPDATE requests 
+                 SET status = ?, operations = ?, files_total = ?, files_processed = ?
+                 WHERE id = ?""",
+        ("processing", operations_str, len(files), 0, request_id),
+    )
     conn.commit()
     conn.close()
 
-    # Process operations
-    for operation in operations:
-        if operation == "ocr":
-            await perform_ocr(request_id, files)
-        elif operation == "rotate_ocr":
-            await perform_rotate_based_on_ocr(request_id, files)
+    # Start processing in background
+    asyncio.create_task(process_pdfs_background(request_id, list(files), operations))
 
-    # Update status to completed
-    conn = get_db()
-    c = conn.cursor()
-    c.execute("UPDATE requests SET status = ? WHERE id = ?", ("completed", request_id))
-    conn.commit()
-    conn.close()
-
-    return JSONResponse({"status": "success", "message": "Processing completed"})
+    return JSONResponse({"status": "processing_started"})
 
 
-async def perform_ocr(request_id: str, files: list):
+async def process_pdfs_background(request_id: str, files: list, operations: list):
     """
-    Perform OCR on all PDF files
-    TODO: Implement OCR functionality
+    Background task to process PDFs
     """
-    pass
+    import time
+
+    start_time = time.time()
+
+    try:
+        do_ocr = "ocr" in operations
+        do_rotation = "rotate" in operations
+
+        for idx, file in enumerate(files):
+            # Update current file and progress
+            conn = get_db()
+            c = conn.cursor()
+            c.execute(
+                """UPDATE requests 
+                         SET files_processed = ?, current_file = ?
+                         WHERE id = ?""",
+                (idx, file["filename"], request_id),
+            )
+            conn.commit()
+            conn.close()
+
+            # Process PDF
+            try:
+                await process_single_pdf(
+                    file["file_path"], file["output_path"], do_ocr, do_rotation
+                )
+            except Exception as e:
+                logger.error(f"Error processing {file['filename']}: {e}")
+
+            # Calculate ETA
+            elapsed = time.time() - start_time
+            if idx > 0:
+                avg_time_per_file = elapsed / (idx + 1)
+                remaining_files = len(files) - (idx + 1)
+                eta_seconds = int(avg_time_per_file * remaining_files)
+            else:
+                eta_seconds = 0
+
+            conn = get_db()
+            c = conn.cursor()
+            c.execute(
+                """UPDATE requests 
+                         SET eta_seconds = ?
+                         WHERE id = ?""",
+                (eta_seconds, request_id),
+            )
+            conn.commit()
+            conn.close()
+
+        # Mark as completed
+        conn = get_db()
+        c = conn.cursor()
+        c.execute(
+            """UPDATE requests 
+                     SET status = ?, files_processed = ?, current_file = NULL
+                     WHERE id = ?""",
+            ("completed", len(files), request_id),
+        )
+        conn.commit()
+        conn.close()
+
+        logger.info(f"Request {request_id} processing completed")
+
+    except Exception as e:
+        logger.error(f"Background processing failed for request {request_id}: {e}")
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("UPDATE requests SET status = ? WHERE id = ?", ("error", request_id))
+        conn.commit()
+        conn.close()
 
 
-async def perform_rotate_based_on_ocr(request_id: str, files: list):
+async def process_single_pdf(
+    input_path: str, output_path: str, do_ocr: bool, do_rotation: bool
+):
     """
-    Rotate pages based on OCR text detection
-    TODO: Implement rotation based on OCR
+    Process a single PDF with OCR and/or rotation
     """
-    pass
+    loop = asyncio.get_event_loop()
+
+    def ocr_task():
+        try:
+            logger.info(f"Processing {input_path}: OCR={do_ocr}, Rotate={do_rotation}")
+
+            # ocrmypdf will add OCR layer by default
+            # skip_text=True skips adding OCR layer (but still does rotation if enabled)
+            result = ocrmypdf.ocr(
+                input_path,
+                output_path,
+                language="eng+rus",
+                rotate_pages=do_rotation,
+                skip_text=not do_ocr,  # False = add OCR layer, True = skip OCR layer
+                force_ocr=do_ocr,  # Force OCR even if text exists
+                verbose=1,
+            )
+
+            logger.info(f"OCR result for {input_path}: {result}")
+
+            if result != ocrmypdf.ExitCode.ok:
+                logger.warning(
+                    f"OCR processing returned code {result} for {input_path}"
+                )
+                if not Path(output_path).exists():
+                    logger.info("Output file doesn't exist, copying input to output")
+                    shutil.copy(input_path, output_path)
+        except Exception as e:
+            logger.error(f"OCR failed for {input_path}: {e}", exc_info=True)
+            # If OCR fails, copy original file
+            if not Path(output_path).exists():
+                shutil.copy(input_path, output_path)
+
+    await loop.run_in_executor(EXECUTOR, ocr_task)
 
 
 def format_file_size(size_bytes: int) -> str:
